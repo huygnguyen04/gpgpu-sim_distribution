@@ -431,6 +431,53 @@ void shader_core_config::reg_options(class OptionParser *opp) {
   option_parser_register(
       opp, "-gpgpu_clock_gated_lanes", OPT_BOOL, &gpgpu_clock_gated_lanes,
       "enable clock gated lanes for power calculations", "0");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_policy", OPT_UINT32, &gpgpu_unit_gating_policy,
+      "unit-level clock gating: 0 = off, 1 = gate after "
+      "-gpgpu_unit_gating_idle_threshold idle cycles, 2 = predictive (gate as "
+      "soon as the unit goes idle if its predicted idle period beats the "
+      "break-even time, else fall back to the threshold)",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_units", OPT_CSTR, &gpgpu_unit_gating_units,
+      "function-unit types that may be gated, from SP,DP,INT,SFU,TENSOR,TEX",
+      "SP,DP,INT,SFU,TENSOR,TEX");
+  option_parser_register(
+      opp, "-gpgpu_unit_idle_clock_frac", OPT_CSTR,
+      &gpgpu_unit_idle_clock_frac_str,
+      "energy of one idle but clocked unit-cycle, in full-warp operations of "
+      "that unit (one value, or one per SP,DP,INT,SFU,TENSOR,TEX); charged "
+      "whether or not gating is on, 0 keeps stock AccelWattch",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_wakeup_energy", OPT_CSTR,
+      &gpgpu_unit_gating_wakeup_energy_str,
+      "energy of one gate-to-ungate transition, in full-warp operations "
+      "(one value, or one per SP,DP,INT,SFU,TENSOR,TEX)",
+      "0");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_wakeup_latency", OPT_CSTR,
+      &gpgpu_unit_gating_wakeup_latency_str,
+      "core cycles from wake-up request until a gated unit can issue (one "
+      "value, or one per SP,DP,INT,SFU,TENSOR,TEX)",
+      "2");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_idle_threshold", OPT_UINT32,
+      &gpgpu_unit_gating_idle_threshold,
+      "idle cycles before a unit is gated (policy 1, and fallback for 2)",
+      "16");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_history_weight", OPT_FLOAT,
+      &gpgpu_unit_gating_history_weight,
+      "policy 2: weight of the newest idle period in the predicted idle "
+      "length (exponential moving average, 0-1)",
+      "0.25");
+  option_parser_register(
+      opp, "-gpgpu_unit_gating_early_wake", OPT_BOOL,
+      &gpgpu_unit_gating_early_wake,
+      "start waking a gated unit when an instruction for it enters the "
+      "operand-collector stage, one stage before it can issue",
+      "0");
   option_parser_register(opp, "-gpgpu_shader_registers", OPT_UINT32,
                          &gpgpu_shader_registers,
                          "Number of registers per shader core. Limits number "

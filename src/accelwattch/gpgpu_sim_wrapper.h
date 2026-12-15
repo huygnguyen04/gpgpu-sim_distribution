@@ -142,6 +142,9 @@ class gpgpu_sim_wrapper {
                           double sin_accesses, double exp_accesses);
   void set_tensor_accesses(double tensor_accesses);
   void set_tex_accesses(double tex_accesses);
+  // unit-level clock gating: idle-clock + wake-up accesses in this sample,
+  // already included in the counters above, per SP,DP,INT,SFU,TENSOR,TEX
+  void set_unit_gating_extra(const double *extra_accesses);
   void set_avg_active_threads(float active_threads);
   void set_active_lanes_power(double sp_avg_active_lane,
                               double sfu_avg_active_lane);
@@ -184,6 +187,7 @@ class gpgpu_sim_wrapper {
   std::vector<double>
       sample_perf_counters;  // Current sample component perf. counts
   std::vector<double> initpower_coeff;
+  double ug_extra_acc[6] = {};  // see set_unit_gating_extra
   std::vector<double> effpower_coeff;
 
   // For calculating steady-state average

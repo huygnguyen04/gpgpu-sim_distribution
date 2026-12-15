@@ -421,29 +421,43 @@ void shader_core_ctx::create_exec_pipeline() {
 
   for (unsigned k = 0; k < m_config->gpgpu_num_sp_units; k++) {
     m_fu.push_back(new sp_unit(&m_pipeline_reg[EX_WB], m_config, this, k));
+    m_fu_gate_type.push_back(UG_SP);
     m_dispatch_port.push_back(ID_OC_SP);
     m_issue_port.push_back(OC_EX_SP);
   }
 
   for (unsigned k = 0; k < m_config->gpgpu_num_dp_units; k++) {
     m_fu.push_back(new dp_unit(&m_pipeline_reg[EX_WB], m_config, this, k));
+    m_fu_gate_type.push_back(UG_DP);
     m_dispatch_port.push_back(ID_OC_DP);
     m_issue_port.push_back(OC_EX_DP);
   }
   for (unsigned k = 0; k < m_config->gpgpu_num_int_units; k++) {
     m_fu.push_back(new int_unit(&m_pipeline_reg[EX_WB], m_config, this, k));
+    m_fu_gate_type.push_back(UG_INT);
     m_dispatch_port.push_back(ID_OC_INT);
     m_issue_port.push_back(OC_EX_INT);
   }
 
   for (unsigned k = 0; k < m_config->gpgpu_num_sfu_units; k++) {
     m_fu.push_back(new sfu(&m_pipeline_reg[EX_WB], m_config, this, k));
+    m_fu_gate_type.push_back(UG_SFU);
     m_dispatch_port.push_back(ID_OC_SFU);
     m_issue_port.push_back(OC_EX_SFU);
   }
 
+  // With a specialized unit named TENSOR (Accel-Sim's trace mode: HMMA is
+  // SPECIALIZED_UNIT_3_OP), the built-in tensor_core units never execute
+  // anything, so they are not gateable units: charging them idle-clock energy
+  // would bill 8 tensor units per SM instead of the real 4.
+  bool spec_tensor = false;
+  for (unsigned j = 0; j < m_config->m_specialized_unit.size(); j++)
+    if (m_config->m_specialized_unit[j].name == std::string("TENSOR") &&
+        m_config->m_specialized_unit[j].num_units > 0)
+      spec_tensor = true;
   for (unsigned k = 0; k < m_config->gpgpu_num_tensor_core_units; k++) {
     m_fu.push_back(new tensor_core(&m_pipeline_reg[EX_WB], m_config, this, k));
+    m_fu_gate_type.push_back(spec_tensor ? -1 : UG_TENSOR);
     m_dispatch_port.push_back(ID_OC_TENSOR_CORE);
     m_issue_port.push_back(OC_EX_TENSOR_CORE);
   }
@@ -454,6 +468,10 @@ void shader_core_ctx::create_exec_pipeline() {
           &m_pipeline_reg[EX_WB], m_config, this, SPEC_UNIT_START_ID + j,
           m_config->m_specialized_unit[j].name,
           m_config->m_specialized_unit[j].latency, k));
+      const std::string sname = m_config->m_specialized_unit[j].name;
+      m_fu_gate_type.push_back(sname == "TENSOR" ? UG_TENSOR
+                               : sname == "TEX"  ? UG_TEX
+                                                  : -1);
       m_dispatch_port.push_back(m_config->m_specialized_unit[j].ID_OC_SPEC_ID);
       m_issue_port.push_back(m_config->m_specialized_unit[j].OC_EX_SPEC_ID);
     }
@@ -463,6 +481,8 @@ void shader_core_ctx::create_exec_pipeline() {
                               m_operand_collector, m_scoreboard, m_config,
                               m_memory_config, m_stats, m_sid, m_tpc, m_gpu);
   m_fu.push_back(m_ldst_unit);
+  m_fu_gate_type.push_back(-1);  // memory pipeline is never gated
+  m_ug.assign(m_fu.size(), unit_gate_state_t());
   m_dispatch_port.push_back(ID_OC_MEM);
   m_issue_port.push_back(OC_EX_MEM);
 
@@ -652,6 +672,20 @@ void shader_core_stats::print(FILE *fout) const {
   fprintf(fout, "gpgpu_n_tex_insn = %lld\n", gpgpu_n_tex_insn);
   fprintf(fout, "gpgpu_n_const_mem_insn = %lld\n", gpgpu_n_const_insn);
   fprintf(fout, "gpgpu_n_param_mem_insn = %lld\n", gpgpu_n_param_insn);
+
+  // unit-level clock gating (cumulative over all kernels so far)
+  bool ug_used = m_config->gpgpu_unit_gating_policy != 0;
+  for (unsigned t = 0; t < UG_NUM_TYPES; t++)
+    ug_used |= m_config->unit_idle_clock_frac[t] > 0;
+  if (ug_used) {
+    for (unsigned t = 0; t < UG_NUM_TYPES; t++)
+      fprintf(fout,
+              "unit_gating[%s] busy = %llu idle_on = %llu gated = %llu "
+              "waking = %llu wakeups = %llu wake_stall = %llu\n",
+              unit_gate_type_name[t], ug_busy_cycles[t], ug_idle_on_cycles[t],
+              ug_gated_cycles[t], ug_waking_cycles[t], ug_wakeups[t],
+              ug_wake_stall_cycles[t]);
+  }
 
   fprintf(fout, "gpgpu_n_shmem_bkconflict = %lld\n", gpgpu_n_shmem_bkconflict);
   fprintf(fout, "gpgpu_n_l1cache_bkconflict = %lld\n",
@@ -2046,8 +2080,13 @@ void shader_core_ctx::execute() {
       reg_id = m_fu[n]->get_issue_reg_id();
     }
     warp_inst_t **ready_reg = issue_inst.get_ready(partition_issue, reg_id);
-    if (issue_inst.has_ready(partition_issue, reg_id) &&
-        m_fu[n]->can_issue(**ready_reg)) {
+    bool demand = issue_inst.has_ready(partition_issue, reg_id) &&
+                  m_fu[n]->can_issue(**ready_reg);
+    register_set &dispatch_inst = m_pipeline_reg[m_dispatch_port[n]];
+    bool early_demand = m_config->gpgpu_unit_gating_early_wake &&
+                        (!partition_issue || reg_id < dispatch_inst.get_size()) &&
+                        dispatch_inst.has_ready(partition_issue, reg_id);
+    if (unit_gating_step(n, demand, early_demand) && demand) {
       bool schedule_wb_now = !m_fu[n]->stallable();
       int resbus = -1;
       if (schedule_wb_now &&
@@ -2062,6 +2101,105 @@ void shader_core_ctx::execute() {
       }
     }
   }
+}
+
+// Unit-level clock gating. Each gateable unit is ON, GATED (clock off: no
+// issue, no clock energy) or WAKING (clock back on, settling for
+// -gpgpu_unit_gating_wakeup_latency cycles; an instruction waiting for the unit
+// stalls). Every idle cycle with the clock on costs
+// -gpgpu_unit_idle_clock_frac full-warp operations of energy, and every wake-up
+// costs -gpgpu_unit_gating_wakeup_energy. With policy 0 and an idle cost of 0
+// this returns true without touching anything, so stock runs are unchanged.
+bool shader_core_ctx::unit_gating_step(unsigned n, bool demand,
+                                       bool early_demand) {
+  int t = m_fu_gate_type[n];
+  if (t < 0) return true;
+  double idle_cost = m_config->unit_idle_clock_frac[t];
+  bool gating =
+      m_config->gpgpu_unit_gating_policy != 0 && m_config->unit_gating_on[t];
+  if (!gating && idle_cost == 0) return true;
+
+  unit_gate_state_t &g = m_ug[n];
+  unsigned long long now = get_gpu()->global_cycle();
+  double w = m_config->gpgpu_unit_gating_history_weight;
+
+  if (g.state == unit_gate_state_t::GATED) {
+    if (!demand && !(early_demand && m_config->gpgpu_unit_gating_early_wake)) {
+      m_stats->ug_gated_cycles[t]++;
+      g.idle_run++;
+      return false;
+    }
+    g.state = unit_gate_state_t::WAKING;
+    g.wake_done = now + m_config->unit_gating_wakeup_latency[t];
+    m_stats->ug_wakeups[t]++;
+    unit_gating_charge(t, m_config->unit_gating_wakeup_energy[t]);
+    g.predicted_idle = w * g.idle_run + (1 - w) * g.predicted_idle;
+    g.idle_run = 0;
+  }
+  if (g.state == unit_gate_state_t::WAKING) {
+    if (now < g.wake_done) {
+      m_stats->ug_waking_cycles[t]++;
+      if (demand) m_stats->ug_wake_stall_cycles[t]++;
+      unit_gating_charge(t, idle_cost);
+      return false;
+    }
+    g.state = unit_gate_state_t::ON;
+  }
+
+  if (demand || static_cast<pipelined_simd_unit *>(m_fu[n])->is_busy()) {
+    if (g.idle_run > 0) {
+      g.predicted_idle = w * g.idle_run + (1 - w) * g.predicted_idle;
+      g.idle_run = 0;
+    }
+    m_stats->ug_busy_cycles[t]++;
+    return true;
+  }
+  // idle_threshold 0: the clock gate closes in the cycle the unit empties, as
+  // on Vortex test_clkgate (enable = op arriving or ops in flight), so this
+  // first idle cycle is already gated and costs nothing.
+  if (gating && m_config->gpgpu_unit_gating_idle_threshold == 0) {
+    g.state = unit_gate_state_t::GATED;
+    m_stats->ug_gated_cycles[t]++;
+    g.idle_run++;
+    return true;
+  }
+  m_stats->ug_idle_on_cycles[t]++;
+  unit_gating_charge(t, idle_cost);
+  g.idle_run++;
+  if (gating) {
+    bool gate = g.idle_run >= m_config->gpgpu_unit_gating_idle_threshold;
+    // policy 2: gate right away when the idle period is predicted to outlast
+    // the break-even time (wake-up energy / idle cost, plus the wake latency)
+    if (m_config->gpgpu_unit_gating_policy == 2 && idle_cost > 0 &&
+        g.predicted_idle >= m_config->unit_gating_wakeup_energy[t] / idle_cost +
+                                m_config->unit_gating_wakeup_latency[t])
+      gate = true;
+    if (gate) g.state = unit_gate_state_t::GATED;
+  }
+  return true;
+}
+
+double unit_gating_extra_acc[UG_NUM_TYPES] = {};
+
+// Idle-clock and wake-up energy go into the same AccelWattch access counter
+// as that unit's instructions, scaled the same way incexecstat scales them,
+// and are also tallied in unit_gating_extra_acc.
+void shader_core_ctx::unit_gating_charge(int type, double warp_ops) {
+  if (warp_ops <= 0 || !get_gpu()->get_config().g_power_simulation_enabled)
+    return;
+  // same unit -> counter mapping and scaling as incexecstat
+  // (SFU idle energy is charged as exp, the most common SFU operation)
+  double *counter[UG_NUM_TYPES] = {
+      m_stats->m_num_fp_acesses,  m_stats->m_num_dp_acesses,
+      m_stats->m_num_ialu_acesses, m_stats->m_num_exp_acesses,
+      m_stats->m_num_tensor_core_acesses, m_stats->m_num_tex_acesses};
+  const double coeff[UG_NUM_TYPES] = {
+      scaling_coeffs->fp_coeff,  scaling_coeffs->dp_coeff,
+      scaling_coeffs->int_coeff, scaling_coeffs->exp_coeff,
+      scaling_coeffs->tensor_coeff, scaling_coeffs->tex_coeff};
+  double acc = warp_ops * m_config->warp_size * coeff[type];
+  counter[type][m_sid] += acc;
+  unit_gating_extra_acc[type] += acc;
 }
 
 void ldst_unit::print_cache_stats(FILE *fp, unsigned &dl1_accesses,

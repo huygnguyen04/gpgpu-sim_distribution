@@ -143,6 +143,16 @@ void mcpat_cycle(const gpgpu_sim_config &config,
 
     wrapper->set_tex_accesses(power_stats->get_tex_accessess(0));
 
+    // unit-level clock gating: this sample's share of the idle-clock and
+    // wake-up accesses included in the counters above
+    static double ug_prev[UG_NUM_TYPES] = {};
+    double ug_delta[UG_NUM_TYPES];
+    for (unsigned t = 0; t < UG_NUM_TYPES; t++) {
+      ug_delta[t] = unit_gating_extra_acc[t] - ug_prev[t];
+      ug_prev[t] = unit_gating_extra_acc[t];
+    }
+    wrapper->set_unit_gating_extra(ug_delta);
+
     wrapper->set_exec_unit_power(power_stats->get_tot_fpu_accessess(0),
                                  power_stats->get_ialu_accessess(0),
                                  power_stats->get_tot_sfu_accessess(0));

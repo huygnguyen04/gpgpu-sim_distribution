@@ -47,6 +47,8 @@
 #include <memory>
 #include <queue>
 #include <set>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1523,6 +1525,24 @@ struct ifetch_buffer_t {
 
 class shader_core_config;
 
+// Unit-level clock gating (-gpgpu_unit_gating_*): the function-unit types
+// that can be gated, in the order the per-type option lists use.
+enum unit_gate_type_t {
+  UG_SP = 0,
+  UG_DP,
+  UG_INT,
+  UG_SFU,
+  UG_TENSOR,
+  UG_TEX,
+  UG_NUM_TYPES
+};
+static const char *const unit_gate_type_name[UG_NUM_TYPES] = {
+    "SP", "DP", "INT", "SFU", "TENSOR", "TEX"};
+// Running total of the idle-clock and wake-up accesses unit gating has added to
+// the AccelWattch counters (all SMs); power_interface passes each sample's
+// share to the power model so it can tell those apart from real work.
+extern double unit_gating_extra_acc[UG_NUM_TYPES];
+
 class simd_function_unit {
  public:
   simd_function_unit(const shader_core_config *config);
@@ -1581,6 +1601,8 @@ class pipelined_simd_unit : public simd_function_unit {
   }
   virtual bool is_issue_partitioned() = 0;
   unsigned get_issue_reg_id() { return m_issue_reg_id; }
+  // an instruction is waiting to start or still in flight
+  bool is_busy() const { return !m_dispatch_reg->empty() || !m_pipeline.empty(); }
   virtual void print(FILE *fp) const {
     simd_function_unit::print(fp);
     for (int s = m_pipeline_depth - 1; s >= 0; s--) {
@@ -2218,6 +2240,51 @@ class shader_core_config : public core_config {
 
     assert(n_simt_clusters % n_chiplet == 0);
     n_simt_clusters_per_chiplet = n_simt_clusters / n_chiplet;
+
+    // unit-level clock gating: which types, and per-type parameters
+    for (unsigned t = 0; t < UG_NUM_TYPES; ++t) {
+      unit_gating_on[t] = false;
+      unit_idle_clock_frac[t] = unit_gating_wakeup_energy[t] = 0;
+      unit_gating_wakeup_latency[t] = 0;
+    }
+    std::stringstream units(gpgpu_unit_gating_units);
+    std::string name;
+    while (std::getline(units, name, ',')) {
+      unsigned t = 0;
+      while (t < UG_NUM_TYPES && name != unit_gate_type_name[t]) t++;
+      if (t == UG_NUM_TYPES) {
+        printf("GPGPU-Sim uArch: unknown unit '%s' in -gpgpu_unit_gating_units"
+               " (use SP,DP,INT,SFU,TENSOR,TEX)\n", name.c_str());
+        abort();
+      }
+      unit_gating_on[t] = true;
+    }
+    parse_unit_gating_list(gpgpu_unit_idle_clock_frac_str,
+                           "-gpgpu_unit_idle_clock_frac", unit_idle_clock_frac);
+    parse_unit_gating_list(gpgpu_unit_gating_wakeup_energy_str,
+                           "-gpgpu_unit_gating_wakeup_energy",
+                           unit_gating_wakeup_energy);
+    double lat[UG_NUM_TYPES];
+    parse_unit_gating_list(gpgpu_unit_gating_wakeup_latency_str,
+                           "-gpgpu_unit_gating_wakeup_latency", lat);
+    for (unsigned t = 0; t < UG_NUM_TYPES; ++t)
+      unit_gating_wakeup_latency[t] = (unsigned)lat[t];
+  }
+  // "v" sets every unit type to v; "v_SP,v_DP,v_INT,v_SFU,v_TENSOR,v_TEX"
+  // sets each type on its own.
+  static void parse_unit_gating_list(const char *str, const char *opt,
+                                     double *out) {
+    std::vector<double> v;
+    std::stringstream ss(str);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) v.push_back(std::stod(tok));
+    if (v.size() != 1 && v.size() != UG_NUM_TYPES) {
+      printf("GPGPU-Sim uArch: %s needs 1 or %d comma-separated values\n", opt,
+             UG_NUM_TYPES);
+      abort();
+    }
+    for (unsigned t = 0; t < UG_NUM_TYPES; ++t)
+      out[t] = v.size() == 1 ? v[0] : v[t];
   }
   void reg_options(class OptionParser *opp);
   unsigned max_cta(const kernel_info_t &k) const;
@@ -2242,6 +2309,19 @@ class shader_core_config : public core_config {
   bool gpgpu_perfect_mem;
   bool gpgpu_clock_gated_reg_file;
   bool gpgpu_clock_gated_lanes;
+  // unit-level clock gating (see unit_gating_step in shader.cc)
+  unsigned gpgpu_unit_gating_policy;  // 0 off, 1 idle timeout, 2 predictive
+  char *gpgpu_unit_gating_units;
+  char *gpgpu_unit_idle_clock_frac_str;
+  char *gpgpu_unit_gating_wakeup_energy_str;
+  char *gpgpu_unit_gating_wakeup_latency_str;
+  unsigned gpgpu_unit_gating_idle_threshold;
+  float gpgpu_unit_gating_history_weight;
+  bool gpgpu_unit_gating_early_wake;
+  bool unit_gating_on[UG_NUM_TYPES];
+  double unit_idle_clock_frac[UG_NUM_TYPES];
+  double unit_gating_wakeup_energy[UG_NUM_TYPES];
+  unsigned unit_gating_wakeup_latency[UG_NUM_TYPES];
   enum divergence_support_t model;
   unsigned n_thread_per_shader;
   unsigned n_regfile_gating_group;
@@ -2644,6 +2724,15 @@ class shader_core_stats : public shader_core_stats_pod {
   const std::vector<std::vector<unsigned>> &get_warp_slot_issue() const {
     return m_shader_warp_slot_issue_distro;
   }
+
+  // unit-level clock gating, summed over all units of a type on all SMs
+  // (unit-cycles, counted only while the SM is active)
+  unsigned long long ug_busy_cycles[UG_NUM_TYPES] = {};
+  unsigned long long ug_idle_on_cycles[UG_NUM_TYPES] = {};  // idle, clocked
+  unsigned long long ug_gated_cycles[UG_NUM_TYPES] = {};
+  unsigned long long ug_waking_cycles[UG_NUM_TYPES] = {};
+  unsigned long long ug_wakeups[UG_NUM_TYPES] = {};
+  unsigned long long ug_wake_stall_cycles[UG_NUM_TYPES] = {};  // demand waited
 
  private:
   const shader_core_config *m_config;
@@ -3110,6 +3199,12 @@ class shader_core_ctx : public core_t {
     return (((32 - active_count) >> 1) * latency);
   }
 
+  // unit-level clock gating: advance function unit n's gate state by one core
+  // cycle; returns false while the unit is gated or still waking up
+  bool unit_gating_step(unsigned n, bool demand, bool early_demand);
+  // add warp_ops full-warp operations' worth of energy to the unit's counter
+  void unit_gating_charge(int type, double warp_ops);
+
   int test_res_bus(int latency);
   address_type next_pc(int tid) const;
   void fetch();
@@ -3227,6 +3322,14 @@ class shader_core_ctx : public core_t {
   std::vector<unsigned> m_issue_port;
   std::vector<simd_function_unit *>
       m_fu;  // stallable pipelines should be last in this array
+  std::vector<int> m_fu_gate_type;  // unit_gate_type_t, or -1 (never gated)
+  struct unit_gate_state_t {
+    enum { ON, GATED, WAKING } state = ON;
+    unsigned long long wake_done = 0;  // cycle the unit can issue again
+    unsigned idle_run = 0;     // idle cycles since the unit was last used
+    double predicted_idle = 0;  // history-weighted idle-period length
+  };
+  std::vector<unit_gate_state_t> m_ug;
   ldst_unit *m_ldst_unit;
   static const unsigned MAX_ALU_LATENCY = 512;
   unsigned num_result_bus;

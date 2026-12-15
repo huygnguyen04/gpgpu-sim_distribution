@@ -499,6 +499,10 @@ void gpgpu_sim_wrapper::set_tex_accesses(double tex_accesses) {
   sample_perf_counters[TEX_ACC] = tex_accesses;
 }
 
+void gpgpu_sim_wrapper::set_unit_gating_extra(const double *extra_accesses) {
+  for (unsigned i = 0; i < 6; i++) ug_extra_acc[i] = extra_accesses[i];
+}
+
 void gpgpu_sim_wrapper::set_avg_active_threads(float active_threads) {
   avg_threads_per_warp = (unsigned)ceil(active_threads);
   avg_threads_per_warp_tot += active_threads;
@@ -805,6 +809,31 @@ double gpgpu_sim_wrapper::calculate_static_power() {
       initpower_coeff[FP_SIN_ACC] + initpower_coeff[FP_EXP_ACC];
   double tensor_accesses = initpower_coeff[TENSOR_ACC];
   double tex_accesses = initpower_coeff[TEX_ACC];
+
+  // Unit-level clock gating adds idle-clock and wake-up energy to the unit
+  // counters. That energy must not make an unused unit look used here, where
+  // the static-power category is picked from which units had accesses.
+  auto only_gating = [](double raw, double extra) {
+    return extra > 0 && raw - extra <= 1e-9 * (1.0 + raw);
+  };
+  const std::vector<double> &c = sample_perf_counters;
+  if (only_gating(c[FP_ACC] + c[FP_MUL_ACC] + c[FP_DIV_ACC], ug_extra_acc[0]))
+    fp_accesses = 0.0;
+  if (only_gating(c[DP_ACC] + c[DP_MUL_ACC] + c[DP_DIV_ACC], ug_extra_acc[1]))
+    dp_accesses = 0.0;
+  if (only_gating(c[INT_ACC], ug_extra_acc[2])) {
+    int_add_accesses = 0.0;
+    if (only_gating(c[INT_ACC] + c[INT_MUL24_ACC] + c[INT_MUL32_ACC] +
+                        c[INT_MUL_ACC] + c[INT_DIV_ACC],
+                    ug_extra_acc[2]))
+      int_accesses = 0.0;
+  }
+  if (only_gating(c[FP_SQRT_ACC] + c[FP_LG_ACC] + c[FP_SIN_ACC] + c[FP_EXP_ACC],
+                  ug_extra_acc[3]))
+    sfu_accesses = 0.0;
+  if (only_gating(c[TENSOR_ACC], ug_extra_acc[4])) tensor_accesses = 0.0;
+  if (only_gating(c[TEX_ACC], ug_extra_acc[5])) tex_accesses = 0.0;
+
   double total_static_power = 0.0;
   double base_static_power = 0.0;
   double lane_static_power = 0.0;
