@@ -42,7 +42,7 @@ Policy 2 keeps a moving average of each unit's idle-period length. It gates at o
 
 ## Example
 
-Run the workload twice with the **same** `idle_clock_frac` and compare the two runs. The values here are placeholders, not measurements.
+Run the workload twice with the **same** `idle_clock_frac` and compare the two runs. The values here are placeholders. The ones we measured are in [gating_parameters.csv](https://github.com/huygnguyen04/accel-sim-framework/blob/unit-clock-gating/results/gating_parameters.csv).
 
 Ungated baseline:
 

@@ -1,4 +1,7 @@
 # GPGPU-Sim
+
+> **This fork adds unit-level clock gating** to the shader core and AccelWattch. See [UNIT_GATING.md](UNIT_GATING.md) for the model and options, and [huygnguyen04/accel-sim-framework](https://github.com/huygnguyen04/accel-sim-framework) for our results and how to run it. Everything below is the original GPGPU-Sim README.
+
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/accel-sim/gpgpu-sim_distribution)  
 [![CI Tests](https://github.com/accel-sim/gpgpu-sim_distribution/actions/workflows/main.yml/badge.svg)](https://github.com/accel-sim/gpgpu-sim_distribution/actions/workflows/main.yml)
 - [GPGPU-Sim](#gpgpu-sim)
